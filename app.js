@@ -1591,7 +1591,10 @@
     var token = ++state.foreign.loadVersion;
     var steps = [];
     var remote = String(window.FOREIGN_SRC || '').trim();
-    if (remote) steps.push({ source: 'remote', get: function () { return foreignFetchJson(remote); } });
+    if (remote) steps.push({ source: 'remote', get: function () {
+      var bust = remote + (remote.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now();
+      return foreignFetchJson(bust);
+    } });
     steps.push({ source: 'data-file', get: function () { return foreignFetchJson('data/foreign-reading.json'); } });
     steps.push({
       source: 'local-backup',
