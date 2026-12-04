@@ -30,3 +30,6 @@ data/*private*.json
 kaoyan-bank-*.json
 kaoyan-backup-*.json
 *.private.json
+data/foreign-reading.json
+
+.codex-project/

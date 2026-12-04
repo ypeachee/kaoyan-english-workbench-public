@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  var K = { bank: 'ky.bank.v1', progress: 'ky.progress.v1', settings: 'ky.settings.v1', vocab: 'ky.vocab.v1', dictCache: 'ky.dictcache.v1', memory: 'ky.memory.v1', cloud: 'ky.cloud.v1' };
+  var K = { bank: 'ky.bank.v1', progress: 'ky.progress.v1', settings: 'ky.settings.v1', vocab: 'ky.vocab.v1', dictCache: 'ky.dictcache.v1', memory: 'ky.memory.v1', cloud: 'ky.cloud.v1', foreignData: 'ky.foreign.data.v1', foreignRead: 'ky.foreign.read.v1', foreignProgress: 'ky.foreign.progress.v1', foreignReadAt: 'ky.foreign.read.at.v1' };
   var DEFAULT_SETTINGS = { theme: 'auto', fontSize: 18, dailyGoal: 2, lookupOnline: true };
   var FEEDBACK_EMAIL = 'qdgzhtao@163.com';
 
@@ -46,12 +46,23 @@
     practice: null,
     timerId: null,
     word: null,
-    vocabQuery: ''
+    vocabQuery: '',
+    foreignData: store.read(K.foreignData, null),
+    foreignRead: store.read(K.foreignRead, []),
+    foreignProgress: store.read(K.foreignProgress, {}),
+    foreignReadAt: store.read(K.foreignReadAt, {}),
+    foreign: { loading: false, resolved: false, failed: false, source: '', loadVersion: 0 },
+    foreignArticle: null,
+    foreignScrollTimer: null
   };
   if (!Array.isArray(state.bank)) state.bank = [];
   if (!state.progress || typeof state.progress !== 'object') state.progress = {};
   if (!Array.isArray(state.vocab)) state.vocab = [];
   if (!state.dictCache || typeof state.dictCache !== 'object') state.dictCache = {};
+  if (!Array.isArray(state.foreignRead)) state.foreignRead = [];
+  state.foreignRead = state.foreignRead.filter(function (id, i, arr) { return typeof id === 'string' && arr.indexOf(id) === i; });
+  if (!state.foreignProgress || typeof state.foreignProgress !== 'object') state.foreignProgress = {};
+  if (!state.foreignReadAt || typeof state.foreignReadAt !== 'object') state.foreignReadAt = {};
   var realCache = null;
   var realLoading = false;
 
@@ -495,6 +506,7 @@
   var ROUTES = {
     dashboard: { title: '工作台', sub: '把真题拆成今天能完成的一小步' },
     library: { title: '题库', sub: '内置 148 篇真题 + 2 篇示例' },
+    reading: { title: '外刊', sub: '读原文，查单词，标记进度' },
     practice: { title: '练习', sub: '先做题，再对答案' },
     wrong: { title: '错题本', sub: '只复习真正做错的题' },
     vocab: { title: '生词本', sub: '长按查词，随手收藏' },
@@ -506,12 +518,22 @@
     location.hash = '#/' + route + (param ? '/' + encodeURIComponent(param) : '');
   }
   function onHash(skipScroll) {
+    saveForeignScroll();
     if (state.word) closeWordCard();
-    var m = location.hash.match(/^#\/([a-z-]+)(?:\/(.+))?$/);
-    var route = m ? m[1] : 'dashboard';
-    var param = m && m[2] ? decodeURIComponent(m[2]) : null;
+    var hash = location.hash || '';
+    var m = null, route = 'dashboard', param = null;
+    if (/^#reading(?:\/(.+))?$/.test(hash)) {
+      m = hash.match(/^#reading(?:\/(.+))?$/);
+      route = 'reading';
+      param = m && m[1] ? decodeURIComponent(m[1]) : null;
+    } else {
+      m = hash.match(/^#\/([a-z-]+)(?:\/(.+))?$/);
+      route = m ? m[1] : 'dashboard';
+      param = m && m[2] ? decodeURIComponent(m[2]) : null;
+    }
     if (!ROUTES[route]) route = 'notfound';
     if (route !== 'practice') stopTimer();
+    if (route !== 'reading' || !param) state.foreignArticle = null;
     $$('.view').forEach(function (v) { v.hidden = true; });
     var view = $('#view-' + route); if (view) view.hidden = false;
     $('#page-title').textContent = ROUTES[route].title;
@@ -521,6 +543,10 @@
     });
     if (route === 'dashboard') renderDashboard();
     if (route === 'library') renderLibrary();
+    if (route === 'reading') {
+      if (param) renderReadingArticle(param);
+      else renderReading();
+    }
     if (route === 'practice') renderPractice(param);
     if (route === 'wrong') renderWrong();
     if (route === 'vocab') renderVocab();
@@ -528,7 +554,7 @@
     if (route === 'settings') renderSettings();
     touchMemory(route, param);
     updateSideProgress();
-    if (skipScroll !== true) window.scrollTo(0, 0);
+    if (skipScroll !== true && !(route === 'reading' && param)) window.scrollTo(0, 0);
   }
 
   /* ---------- dashboard ---------- */
@@ -560,7 +586,7 @@
     $('#dash-date').textContent = now.getFullYear() + ' 年 ' + (now.getMonth() + 1) + ' 月 ' + now.getDate() + ' 日 · 星期' + week;
     $('#dash-greeting').textContent = greeting();
 
-    var today = 0;
+    var today = foreignTodayRead();
     Object.keys(state.progress).forEach(function (id) { var r = state.progress[id]; if (r && r.submitted && r.updatedAt && r.updatedAt.slice(0, 10) === dayKey()) today++; });
     var goal = Math.max(1, state.settings.dailyGoal || 2);
     $('#goal-num').textContent = today;
@@ -1505,11 +1531,377 @@
     renderSettings();
   }
 
+  /* ---------- foreign reading ---------- */
+  function foreignArticles() {
+    var data = state.foreignData;
+    var rows = data && Array.isArray(data.articles) ? data.articles.slice() : [];
+    var order = {};
+    rows.forEach(function (a, i) { order[a.id] = i; });
+    rows.sort(function (a, b) {
+      var byDate = String(b.date || '').localeCompare(String(a.date || ''));
+      return byDate || (order[a.id] - order[b.id]);
+    });
+    return rows;
+  }
+  function foreignById(id) {
+    return foreignArticles().filter(function (a) { return a.id === id; })[0] || null;
+  }
+  function normalizeForeignData(raw) {
+    var list = Array.isArray(raw) ? raw : (raw && raw.articles);
+    if (!Array.isArray(list)) throw new Error('需要 articles 数组');
+    var seen = {};
+    var articles = [];
+    list.forEach(function (a) {
+      if (!a || !a.id || !a.title) return;
+      var id = String(a.id).trim();
+      if (!id || seen[id]) return;
+      seen[id] = 1;
+      var vocab = (Array.isArray(a.vocab) ? a.vocab : []).map(function (v) { return String(v || '').trim(); }).filter(Boolean).slice(0, 5);
+      var blocks = (Array.isArray(a.blocks) ? a.blocks : []).map(function (b) {
+        var t = b && (b.t === 'rubric' || b.t === 'h') ? b.t : 'p';
+        return { t: t, p: String(b && b.p != null ? b.p : '') };
+      }).filter(function (b) { return b.p !== ''; });
+      articles.push({
+        id: id,
+        source: String(a.source || '外刊'),
+        section: String(a.section || ''),
+        date: String(a.date || ''),
+        title: String(a.title),
+        words: Math.max(0, parseInt(a.words, 10) || 0),
+        why: String(a.why || ''),
+        url: String(a.url || ''),
+        vocab: vocab,
+        blocks: blocks
+      });
+    });
+    if (!articles.length) throw new Error('没有可用的文章');
+    return { version: raw && raw.version || 1, updated: raw && raw.updated || '', articles: articles };
+  }
+  function foreignFetchJson(url) {
+    return fetch(url, { cache: 'no-store' }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(normalizeForeignData);
+  }
+  function loadForeign() {
+    if (state.foreign.loading) return;
+    state.foreign.loading = true;
+    state.foreign.resolved = false;
+    state.foreign.failed = false;
+    var token = ++state.foreign.loadVersion;
+    var steps = [];
+    var remote = String(window.FOREIGN_SRC || '').trim();
+    if (remote) steps.push({ source: 'remote', get: function () { return foreignFetchJson(remote); } });
+    steps.push({ source: 'data-file', get: function () { return foreignFetchJson('data/foreign-reading.json'); } });
+    steps.push({
+      source: 'local-backup',
+      get: function () {
+        var raw = store.read(K.foreignData, null);
+        if (!raw) return Promise.reject(new Error('没有导入副本'));
+        return Promise.resolve().then(function () { return normalizeForeignData(raw); });
+      }
+    });
+    var i = 0;
+    function next() {
+      if (token !== state.foreign.loadVersion) return;
+      if (i >= steps.length) {
+        state.foreignData = null;
+        state.foreign.loading = false;
+        state.foreign.resolved = true;
+        state.foreign.failed = true;
+        state.foreign.source = '';
+        foreignRefreshView();
+        return;
+      }
+      var step = steps[i++];
+      step.get().then(function (data) {
+        if (token !== state.foreign.loadVersion) return;
+        state.foreignData = data;
+        state.foreign.loading = false;
+        state.foreign.resolved = true;
+        state.foreign.failed = false;
+        state.foreign.source = step.source;
+        foreignRefreshView();
+      }).catch(next);
+    }
+    next();
+  }
+  function ensureForeignLoaded() {
+    if (!state.foreign.resolved && !state.foreign.loading) loadForeign();
+  }
+  function foreignReadMap() {
+    var map = {};
+    state.foreignRead.forEach(function (id) { map[id] = true; });
+    return map;
+  }
+  function foreignIsRead(id) { return state.foreignRead.indexOf(id) >= 0; }
+  function foreignTodayRead() {
+    var k = dayKey(), n = 0;
+    state.foreignRead.forEach(function (id) {
+      var at = state.foreignReadAt[id];
+      if (at && String(at).slice(0, 10) === k) n++;
+    });
+    return n;
+  }
+  function foreignMinutes(words) {
+    return Math.max(1, Math.ceil((Number(words) || 0) / 120));
+  }
+  function foreignImportControl(label, small) {
+    return '<button class="btn ghost' + (small ? ' sm' : '') + '" type="button" data-foreign-import>' + esc(label) + '</button>' +
+      '<input id="foreign-import-file" type="file" accept=".json,application/json" hidden>';
+  }
+  function foreignLoadingCard() {
+    return '<div class="card reading-status"><span class="spinner" aria-hidden="true"></span><span>正在载入外刊…</span></div>';
+  }
+  function foreignEmptyCard() {
+    return '<div class="card empty-state reading-empty"><h2>还没有外刊内容</h2>' +
+      '<p class="muted">请先导入外刊 JSON。导入后会保存在本机，下次打开仍可使用。</p>' +
+      '<div>' + foreignImportControl('导入 JSON') + '</div></div>';
+  }
+  function foreignRowHtml(a, readMap) {
+    var read = !!readMap[a.id];
+    return '<button class="reading-row' + (read ? ' is-read' : '') + '" type="button" data-reading-open="' + esc(a.id) + '">' +
+      '<span class="reading-dot" aria-label="' + (read ? '已读' : '未读') + '"></span>' +
+      '<span class="reading-row-main">' +
+        '<span class="reading-row-kicker"><span class="source-badge">' + esc(a.source || '外刊') + '</span><span class="reading-section">' + esc(a.section || '') + '</span></span>' +
+        '<span class="reading-row-title">' + esc(a.title) + '</span>' +
+      '</span>' +
+      '<span class="reading-row-meta"><b>' + esc(a.words || 0) + '</b> 词 · ' + foreignMinutes(a.words) + ' 分钟</span>' +
+    '</button>';
+  }
+  function renderReading() {
+    var root = $('#reading-root');
+    if (!root) return;
+    ensureForeignLoaded();
+    if (state.foreign.loading || !state.foreign.resolved) {
+      root.innerHTML = foreignLoadingCard();
+      return;
+    }
+    if (!state.foreignData) {
+      root.innerHTML = foreignEmptyCard();
+      return;
+    }
+    var articles = foreignArticles();
+    var readMap = foreignReadMap();
+    var readCount = articles.filter(function (a) { return readMap[a.id]; }).length;
+    var pick = articles.filter(function (a) { return !readMap[a.id]; })[0] || articles[0];
+    var groups = {}, dates = [];
+    articles.forEach(function (a) {
+      var d = a.date || '日期未标';
+      if (!groups[d]) { groups[d] = []; dates.push(d); }
+      groups[d].push(a);
+    });
+    dates.sort(function (a, b) { return b.localeCompare(a); });
+    var groupHtml = dates.map(function (d) {
+      return '<div class="reading-group"><div class="reading-group-head"><span>' + esc(d) + '</span><small>' + groups[d].length + ' 篇</small></div>' +
+        groups[d].map(function (a) { return foreignRowHtml(a, readMap); }).join('') + '</div>';
+    }).join('');
+    root.innerHTML =
+      '<section class="card reading-pick">' +
+        '<p class="eyebrow">今日推荐</p>' +
+        '<div class="reading-pick-main">' +
+          '<div class="reading-pick-copy"><div class="reading-row-kicker"><span class="source-badge">' + esc(pick.source || '外刊') + '</span><span class="reading-section">' + esc(pick.section || '') + '</span></div>' +
+            '<h2>' + esc(pick.title) + '</h2>' +
+            '<p class="reading-pick-meta">' + esc(pick.words || 0) + ' 词 · 预计 ' + foreignMinutes(pick.words) + ' 分钟</p>' +
+            (pick.why ? '<p class="reading-pick-why">' + esc(pick.why) + '</p>' : '') +
+          '</div>' +
+          '<button class="btn primary reading-pick-btn" type="button" data-reading-open="' + esc(pick.id) + '">开始阅读</button>' +
+        '</div>' +
+      '</section>' +
+      '<section class="card reading-list">' +
+        '<div class="card-head"><h3>全部外刊</h3><span class="muted small">按日期倒序</span></div>' +
+        groupHtml +
+        '<div class="reading-list-foot"><span class="muted small">共 ' + articles.length + ' 篇 · 已读 ' + readCount + ' 篇</span>' + foreignImportControl('导入外刊 JSON', true) + '</div>' +
+      '</section>';
+  }
+  function foreignContextFor(article, word) {
+    if (!article) return '';
+    var rx;
+    try { rx = new RegExp('\\b' + String(word).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i'); }
+    catch (e) { rx = null; }
+    var blocks = article.blocks || [];
+    for (var i = 0; i < blocks.length; i++) {
+      var text = String(blocks[i].p || '');
+      if (!rx || !rx.test(text)) continue;
+      var parts = text.match(/[^.!?]+[.!?]+(?:["'”’)]*)?|[^.!?]+$/g) || [text];
+      for (var j = 0; j < parts.length; j++) {
+        if (rx.test(parts[j])) {
+          var sentence = parts[j].trim().replace(/\s+/g, ' ');
+          return sentence.length > 300 ? sentence.slice(0, 297) + '…' : sentence;
+        }
+      }
+      return text.length > 300 ? text.slice(0, 297) + '…' : text;
+    }
+    return article.title || article.why || '';
+  }
+  function restoreForeignScroll(id) {
+    setTimeout(function () {
+      if (state.foreignArticle !== id) return;
+      var y = Number(state.foreignProgress[id]) || 0;
+      window.scrollTo(0, Math.max(0, y));
+    }, 0);
+  }
+  function saveForeignScroll() {
+    if (!state.foreignArticle) return;
+    var y = Math.max(0, Math.round(window.scrollY || document.documentElement.scrollTop || 0));
+    state.foreignProgress[state.foreignArticle] = y;
+    store.write(K.foreignProgress, state.foreignProgress);
+  }
+  function foreignBlockHtml(b) {
+    if (b.t === 'rubric') return '<p class="foreign-rubric">' + esc(b.p) + '</p>';
+    if (b.t === 'h') return '<h2 class="foreign-subhead">' + esc(b.p) + '</h2>';
+    return '<p class="foreign-paragraph">' + esc(b.p) + '</p>';
+  }
+  function renderReadingArticle(id) {
+    var root = $('#reading-root');
+    if (!root) return;
+    ensureForeignLoaded();
+    if (state.foreign.loading || !state.foreign.resolved) {
+      root.innerHTML = foreignLoadingCard();
+      return;
+    }
+    var articles = foreignArticles();
+    var article = foreignById(id);
+    if (!article) {
+      state.foreignArticle = null;
+      root.innerHTML = '<div class="card empty-state"><h2>没有找到这篇外刊</h2><p class="muted">内容可能已被替换，请返回列表重新选择。</p><button class="btn primary" type="button" data-reading-back>返回外刊</button></div>';
+      return;
+    }
+    state.foreignArticle = article.id;
+    var idx = articles.map(function (a) { return a.id; }).indexOf(article.id);
+    var prev = idx > 0 ? articles[idx - 1] : null;
+    var next = idx >= 0 && idx < articles.length - 1 ? articles[idx + 1] : null;
+    var read = foreignIsRead(article.id);
+    var vocabHtml = article.vocab.length ? '<div class="foreign-vocab"><span class="foreign-vocab-label">VOCAB</span><div class="foreign-vocab-list">' +
+      article.vocab.map(function (word) {
+        return '<span class="foreign-vocab-chip"><button class="foreign-vocab-word" type="button" data-foreign-word="' + esc(word) + '">' + esc(word) + '</button>' +
+          '<button class="foreign-vocab-add" type="button" data-foreign-add="' + esc(word) + '" aria-label="加入生词本：' + esc(word) + '">+</button></span>';
+      }).join('') + '</div></div>' : '';
+    root.innerHTML = '<div class="card foreign-reader">' +
+      '<button class="btn ghost sm foreign-back" type="button" data-reading-back>← 外刊</button>' +
+      '<header class="foreign-head"><div class="foreign-meta"><span>' + esc(article.source || '外刊') + '</span><span>' + esc(article.section || '') + '</span><span>' + esc(article.date || '') + '</span><span>' + esc(article.words || 0) + ' 词</span></div>' +
+        '<h1>' + esc(article.title) + '</h1>' +
+        (article.why ? '<p class="foreign-why">' + esc(article.why) + '</p>' : '') +
+      '</header>' +
+      '<div class="passage foreign-body">' + article.blocks.map(foreignBlockHtml).join('') + '</div>' +
+      vocabHtml +
+      '</div>' +
+      '<div class="foreign-actions"><button class="btn ' + (read ? 'ghost' : 'primary') + '" type="button" data-reading-toggle="' + esc(article.id) + '" aria-pressed="' + (read ? 'true' : 'false') + '" title="' + (read ? '点击取消已读' : '标记本篇为已读') + '">' + (read ? '已读 ✓' : '标记已读') + '</button>' +
+        '<div class="foreign-nav"><button class="btn ghost sm" type="button" data-reading-nav="prev"' + (prev ? ' data-reading-id="' + esc(prev.id) + '"' : ' disabled') + '>上一篇</button>' +
+        '<button class="btn ghost sm" type="button" data-reading-nav="next"' + (next ? ' data-reading-id="' + esc(next.id) + '"' : ' disabled') + '>下一篇</button></div></div>';
+    restoreForeignScroll(article.id);
+  }
+  function toggleForeignRead(id) {
+    var marking = !foreignIsRead(id);
+    if (marking) {
+      state.foreignRead.push(id);
+      state.foreignReadAt[id] = new Date().toISOString();
+    } else {
+      state.foreignRead = state.foreignRead.filter(function (x) { return x !== id; });
+      delete state.foreignReadAt[id];
+    }
+    store.write(K.foreignRead, state.foreignRead);
+    store.write(K.foreignReadAt, state.foreignReadAt);
+    saveForeignScroll();
+    if (state.foreignArticle === id) renderReadingArticle(id);
+    else foreignRefreshView();
+    toast(marking ? '已标记为已读' : '已取消已读');
+  }
+  function addForeignWord(word, article) {
+    var w = normalizeWord(word);
+    if (!w || !article) return;
+    var context = foreignContextFor(article, w);
+    var local = lookupLocal(w);
+    var existing = null;
+    for (var i = 0; i < state.vocab.length; i++) {
+      if (String(state.vocab[i].word || '').toLowerCase() === w) { existing = state.vocab[i]; break; }
+    }
+    if (existing) {
+      existing.count = (existing.count || 1) + 1;
+      existing.updatedAt = new Date().toISOString();
+      if (!existing.context && context) existing.context = context;
+      persistVocab(); toast('这个单词已经在生词本里'); return;
+    }
+    var now = new Date().toISOString();
+    state.vocab.unshift({
+      word: w,
+      pos: (local && local.pos) || '',
+      zh: (local && local.zh) || '',
+      context: context,
+      paperId: 'foreign:' + article.id,
+      createdAt: now, updatedAt: now, count: 1
+    });
+    persistVocab();
+    toast('已加入生词本：' + w);
+  }
+  function foreignRefreshView() {
+    var m = (location.hash || '').match(/^#(?:\/)?reading(?:\/(.+))?$/);
+    if (!m) return;
+    if (m[1]) renderReadingArticle(decodeURIComponent(m[1]));
+    else renderReading();
+  }
+  function importForeignFile(file) {
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var data = normalizeForeignData(JSON.parse(String(reader.result || '')));
+        state.foreign.loadVersion++;
+        state.foreignData = data;
+        state.foreign.loading = false;
+        state.foreign.resolved = true;
+        state.foreign.failed = false;
+        state.foreign.source = 'import';
+        store.write(K.foreignData, data);
+        foreignRefreshView();
+        toast('已导入 ' + data.articles.length + ' 篇外刊');
+      } catch (err) {
+        toast('外刊 JSON 解析失败：' + (err && err.message ? err.message : '未知错误'));
+      }
+    };
+    reader.onerror = function () { toast('读取外刊 JSON 失败'); };
+    reader.readAsText(file);
+  }
+
   /* ---------- events ---------- */
   document.addEventListener('click', function (e) {
     var t = e.target;
     var routeEl = t.closest('[data-route]');
     if (routeEl) { e.preventDefault(); closeWordCard(); go(routeEl.dataset.route); return; }
+
+    var readingOpen = t.closest('[data-reading-open]');
+    if (readingOpen) { e.preventDefault(); saveForeignScroll(); go('reading', readingOpen.dataset.readingOpen); return; }
+    var readingBack = t.closest('[data-reading-back]');
+    if (readingBack) { e.preventDefault(); saveForeignScroll(); go('reading'); return; }
+    var readingToggle = t.closest('[data-reading-toggle]');
+    if (readingToggle) { e.preventDefault(); toggleForeignRead(readingToggle.dataset.readingToggle); return; }
+    var readingNav = t.closest('[data-reading-nav]');
+    if (readingNav) {
+      e.preventDefault();
+      if (readingNav.dataset.readingId) { saveForeignScroll(); go('reading', readingNav.dataset.readingId); }
+      return;
+    }
+    var foreignWord = t.closest('[data-foreign-word]');
+    if (foreignWord) {
+      e.preventDefault();
+      var article = state.foreignArticle ? foreignById(state.foreignArticle) : null;
+      openWordCard(foreignWord.dataset.foreignWord, foreignContextFor(article, foreignWord.dataset.foreignWord));
+      return;
+    }
+    var foreignAdd = t.closest('[data-foreign-add]');
+    if (foreignAdd) {
+      e.preventDefault();
+      var current = state.foreignArticle ? foreignById(state.foreignArticle) : null;
+      addForeignWord(foreignAdd.dataset.foreignAdd, current);
+      return;
+    }
+    var foreignImport = t.closest('[data-foreign-import]');
+    if (foreignImport) {
+      e.preventDefault();
+      var fileInput = $('#foreign-import-file');
+      if (fileInput) { fileInput.value = ''; fileInput.click(); }
+      return;
+    }
 
     var vSpeak = t.closest('[data-vocab-speak]');
     if (vSpeak) { e.preventDefault(); speakWord(vSpeak.dataset.vocabSpeak); return; }
@@ -1592,6 +1984,16 @@
 
     if (state.word && !t.closest('#word-card') && !lookupZone(t) && Date.now() - state.word.openedAt > 300) closeWordCard();
   });
+
+  document.addEventListener('change', function (e) {
+    if (e.target && e.target.id === 'foreign-import-file') importForeignFile(e.target.files && e.target.files[0]);
+  });
+  window.addEventListener('scroll', function () {
+    if (!state.foreignArticle) return;
+    clearTimeout(state.foreignScrollTimer);
+    state.foreignScrollTimer = setTimeout(saveForeignScroll, 120);
+  }, { passive: true });
+  window.addEventListener('pagehide', saveForeignScroll);
 
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape' && state.word) { closeWordCard(); return; }
@@ -1676,7 +2078,7 @@
     pendingOptionSelect.opt = null;
   }
   function lookupZone(target) {
-    return target && target.closest ? target.closest('.passage, .q-stem, .opt, .explain') : null;
+    return target && target.closest ? target.closest('.passage, .foreign-body, .q-stem, .opt, .explain') : null;
   }
   function lookupAtPoint(x, y) {
     var hit = wordRangeAtPoint(x, y);
