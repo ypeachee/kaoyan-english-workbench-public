@@ -63,6 +63,7 @@
   state.foreignRead = state.foreignRead.filter(function (id, i, arr) { return typeof id === 'string' && arr.indexOf(id) === i; });
   if (!state.foreignProgress || typeof state.foreignProgress !== 'object') state.foreignProgress = {};
   if (!state.foreignReadAt || typeof state.foreignReadAt !== 'object') state.foreignReadAt = {};
+  var readingActiveTimer = null;
   var realCache = null;
   var realLoading = false;
 
@@ -971,14 +972,28 @@
     persistDictCache();
   }
   var lookupAbort = null;
-  function fetchTranslation(word) {
+  var translationAttemptToken = 0;
+  var translationFailures = {};
+  function fetchTranslationAttempt(word, token) {
+    if (token !== translationAttemptToken) {
+      var stale = new Error('查词已取消'); stale.name = 'AbortError'; return Promise.reject(stale);
+    }
     if (lookupAbort) { try { lookupAbort.abort(); } catch (e) {} }
     var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     lookupAbort = ctrl;
-    var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 9000) : null;
+    var timer = null;
     var url = 'https://api.mymemory.translated.net/get?q=' + encodeURIComponent(word) + '&langpair=en%7Czh-CN';
-    function clear() { if (timer) { clearTimeout(timer); timer = null; } }
-    return fetch(url, { signal: ctrl ? ctrl.signal : undefined })
+    function clear() {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (lookupAbort === ctrl) lookupAbort = null;
+    }
+    var timeout = new Promise(function (resolve, reject) {
+      timer = setTimeout(function () {
+        try { if (ctrl) ctrl.abort(); } catch (e) {}
+        var err = new Error('请求超时'); err.name = 'AbortError'; reject(err);
+      }, 8000);
+    });
+    return Promise.race([fetch(url, { signal: ctrl ? ctrl.signal : undefined }), timeout])
       .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
       .then(function (j) {
         var t = j && j.responseData && j.responseData.translatedText;
@@ -987,12 +1002,25 @@
         if (!t || /MYMEMORY WARNING/i.test(t)) throw new Error('在线翻译暂不可用');
         clear();
         return t;
-      }, function (err) { clear(); throw err; });
+      })
+      .catch(function (err) { clear(); throw err; });
+  }
+  function fetchTranslation(word) {
+    var token = ++translationAttemptToken;
+    if (lookupAbort) { try { lookupAbort.abort(); } catch (e) {} }
+    function attempt(number) {
+      return fetchTranslationAttempt(word, token).catch(function (err) {
+        if (token !== translationAttemptToken) throw err;
+        if (number < 2) return attempt(number + 1);
+        throw err;
+      });
+    }
+    return attempt(1);
   }
   function sentenceFromRange(range, word) {
     var node = range.startContainer;
     var el = node && node.nodeType === 1 ? node : (node && node.parentElement);
-    var block = el && el.closest ? el.closest('p, .passage, .q-stem, .opt, .explain') : null;
+    var block = el && el.closest ? el.closest('p, .pair-en, .passage, .q-stem, .opt, .explain') : null;
     if (!block) return '';
     var text = block.textContent || '';
     var r = document.createRange();
@@ -1008,6 +1036,40 @@
     var e = m ? end + m.index + 1 : text.length;
     var out = text.slice(s + 1, e).trim().replace(/\s+/g, ' ');
     return out.length > 260 ? out.slice(0, 257) + '…' : out;
+  }
+  function readingPairForNode(node) {
+    var el = node && (node.nodeType === 1 ? node : node.parentElement);
+    return el && el.closest ? el.closest('.pair') : null;
+  }
+  function clearReadingPairHighlight() {
+    clearTimeout(readingActiveTimer);
+    readingActiveTimer = null;
+    $$('#reading-root .pair.is-active, #reading-root .pair-en.is-active, #reading-root .pair-zh.is-active').forEach(function (node) {
+      node.classList.remove('is-active');
+    });
+  }
+  function activateReadingPair(pair) {
+    if (!pair) return;
+    clearReadingPairHighlight();
+    pair.classList.add('is-active');
+    var en = pair.querySelector('.pair-en');
+    var zh = pair.querySelector('.pair-zh');
+    if (en) en.classList.add('is-active');
+    if (zh) zh.classList.add('is-active');
+  }
+  function scheduleReadingPairHighlightClear() {
+    // Keep the selected sentence highlighted for two seconds after the word card closes, then fade it out.
+    var pair = $('#reading-root .pair.is-active');
+    if (!pair) return;
+    clearTimeout(readingActiveTimer);
+    readingActiveTimer = setTimeout(function () {
+      readingActiveTimer = null;
+      pair.classList.remove('is-active');
+      var en = pair.querySelector('.pair-en');
+      var zh = pair.querySelector('.pair-zh');
+      if (en) en.classList.remove('is-active');
+      if (zh) zh.classList.remove('is-active');
+    }, 2000);
   }
   function findWordAt(text, offset) {
     var re = /[A-Za-z][A-Za-z'’-]*/g, m;
@@ -1055,8 +1117,9 @@
     if (w.local && w.local.zh) rows.push('<div class="word-sense"><b>本地词库</b><span>' + esc(w.local.zh) + '</span></div>');
     if (w.online) rows.push('<div class="word-sense"><b>在线翻译</b><span>' + esc(w.online) + '</span></div>');
     if (w.loading) rows.push('<div class="word-loading"><span class="spinner"></span>正在联网查词…</div>');
-    if (w.error) rows.push('<div class="word-error">' + esc(w.error) + (state.settings.lookupOnline === false ? '' : ' <button class="btn ghost sm" id="word-retry" type="button">重试</button>') + '</div>');
-    if (!w.local && !w.online && !w.loading && !w.error) rows.push('<p class="muted small" style="margin:0">本地词库没有收录，联网翻译也没有结果。可点“有道”查看详细词典。</p>');
+    if (w.notice) rows.push('<div class="word-note">' + esc(w.notice) + '</div>');
+    if (w.error) rows.push('<div class="word-error">' + esc(w.error) + '</div>');
+    if (!w.local && !w.online && !w.loading && !w.notice && !w.error) rows.push('<p class="muted small" style="margin:0">本地词库没有收录，联网翻译也没有结果。可点“有道”查看详细词典。</p>');
     if (w.context) rows.push('<div class="word-context"><b>语境</b>' + highlightContext(w.context, w.word) + '</div>');
     $('#word-body').innerHTML = rows.join('');
     var saved = state.vocab.some(function (v) { return String(v.word || '').toLowerCase() === w.word; });
@@ -1064,19 +1127,30 @@
     save.textContent = saved ? '已在生词本' : '加入生词本';
     save.disabled = saved;
     $('#word-more').href = 'https://dict.youdao.com/result?word=' + encodeURIComponent(w.word) + '&lang=en';
-    var retry = $('#word-retry');
-    if (retry) retry.addEventListener('click', function () { startOnlineLookup(w.word); });
   }
   function startOnlineLookup(word) {
     var w = state.word; if (!w || w.word !== word) return;
-    if (!state.settings.lookupOnline) { w.loading = false; w.error = '联网查词已关闭，可在设置中开启'; renderWordCard(); return; }
+    var local = w.local || lookupLocal(word);
+    w.local = local;
+    if (local && local.zh) {
+      w.loading = false; w.notice = ''; w.error = ''; renderWordCard(); return;
+    }
+    if (translationFailures[word]) {
+      w.loading = false; w.notice = '没有查到在线释义，可先用右栏中文理解这句'; w.error = ''; renderWordCard(); return;
+    }
+    if (!state.settings.lookupOnline) {
+      w.loading = false; w.notice = '联网查词已关闭，可在设置中开启'; w.error = ''; renderWordCard(); return;
+    }
     var cached = getCachedTranslation(word);
-    if (cached) { w.online = cached; w.loading = false; w.error = ''; renderWordCard(); return; }
-    if (!navigator.onLine) { w.loading = false; w.error = '当前网络不可用'; renderWordCard(); return; }
-    w.loading = true; w.error = ''; renderWordCard();
+    if (cached) { w.online = cached; w.loading = false; w.notice = ''; w.error = ''; renderWordCard(); return; }
+    if (!navigator.onLine) {
+      w.loading = false; w.notice = '没有查到在线释义，可先用右栏中文理解这句'; w.error = ''; renderWordCard(); return;
+    }
+    w.loading = true; w.notice = ''; w.error = ''; renderWordCard();
     fetchTranslation(word).then(function (t) {
       if (state.word !== w) return;
-      state.word.online = t; state.word.loading = false; state.word.error = '';
+      delete translationFailures[word];
+      state.word.online = t; state.word.loading = false; state.word.notice = ''; state.word.error = '';
       for (var i = 0; i < state.vocab.length; i++) {
         if (String(state.vocab[i].word || '').toLowerCase() === word && !state.vocab[i].zh) {
           state.vocab[i].zh = t; persistVocab(); break;
@@ -1085,8 +1159,10 @@
       cacheTranslation(word, t); renderWordCard();
     }).catch(function (err) {
       if (state.word !== w) return;
+      translationFailures[word] = true;
       state.word.loading = false;
-      state.word.error = '在线翻译失败：' + (err && err.name === 'AbortError' ? '请求超时' : (err && err.message ? err.message : '网络错误'));
+      state.word.notice = '没有查到在线释义，可先用右栏中文理解这句';
+      state.word.error = '';
       renderWordCard();
     });
   }
@@ -1102,6 +1178,7 @@
   }
   function closeWordCard() {
     var card = $('#word-card'); if (!card) return;
+    scheduleReadingPairHighlightClear();
     card.hidden = true; state.word = null;
     var sel = window.getSelection(); if (sel) sel.removeAllRanges();
   }
@@ -1559,7 +1636,10 @@
       var vocab = (Array.isArray(a.vocab) ? a.vocab : []).map(function (v) { return String(v || '').trim(); }).filter(Boolean).slice(0, 5);
       var blocks = (Array.isArray(a.blocks) ? a.blocks : []).map(function (b) {
         var t = b && (b.t === 'rubric' || b.t === 'h') ? b.t : 'p';
-        return { t: t, p: String(b && b.p != null ? b.p : '') };
+        var sents = Array.isArray(b && b.sents) ? b.sents.map(function (s) {
+          return { en: String(s && s.en != null ? s.en : ''), zh: String(s && s.zh != null ? s.zh : '') };
+        }).filter(function (s) { return s.en !== ''; }) : [];
+        return { t: t, p: String(b && b.p != null ? b.p : ''), sents: sents };
       }).filter(function (b) { return b.p !== ''; });
       articles.push({
         id: id,
@@ -1591,11 +1671,11 @@
     var token = ++state.foreign.loadVersion;
     var steps = [];
     var remote = String(window.FOREIGN_SRC || '').trim();
+    steps.push({ source: 'data-file', get: function () { return foreignFetchJson('data/foreign-reading.json'); } });
     if (remote) steps.push({ source: 'remote', get: function () {
       var bust = remote + (remote.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now();
       return foreignFetchJson(bust);
     } });
-    steps.push({ source: 'data-file', get: function () { return foreignFetchJson('data/foreign-reading.json'); } });
     steps.push({
       source: 'local-backup',
       get: function () {
@@ -1751,9 +1831,20 @@
     store.write(K.foreignProgress, state.foreignProgress);
   }
   function foreignBlockHtml(b) {
-    if (b.t === 'rubric') return '<p class="foreign-rubric">' + esc(b.p) + '</p>';
-    if (b.t === 'h') return '<h2 class="foreign-subhead">' + esc(b.p) + '</h2>';
-    return '<p class="foreign-paragraph">' + esc(b.p) + '</p>';
+    var sents = Array.isArray(b.sents) ? b.sents : [];
+    if (!sents.length) {
+      if (b.t === 'rubric') return '<p class="foreign-rubric">' + esc(b.p) + '</p>';
+      if (b.t === 'h') return '<h2 class="foreign-subhead">' + esc(b.p) + '</h2>';
+      return '<p class="foreign-paragraph">' + esc(b.p) + '</p>';
+    }
+    var groupClass = 'pair-group' + (b.t === 'h' ? ' pair-group-heading' : '');
+    return '<div class="' + groupClass + '">' + sents.map(function (s) {
+      var zh = String(s.zh || '');
+      return '<div class="pair">' +
+        '<div class="pair-en" lang="en">' + esc(s.en) + '</div>' +
+        '<div class="pair-zh" lang="zh-CN">' + (zh ? esc(zh) : '<span class="pair-empty" aria-label="暂无中文"></span>') + '</div>' +
+      '</div>';
+    }).join('') + '</div>';
   }
   function renderReadingArticle(id) {
     var root = $('#reading-root');
@@ -2088,6 +2179,7 @@
     if (!hit) return false;
     cancelPendingOptionSelect();
     selectRange(hit.range);
+    activateReadingPair(readingPairForNode(hit.range.startContainer));
     openWordCard(hit.word, sentenceFromRange(hit.range, hit.word));
     lookupPress.fired = Date.now();
     return true;
@@ -2134,8 +2226,10 @@
       var el = node && (node.nodeType === 1 ? node : node.parentElement);
       if (!lookupZone(el)) return;
       var word = normalizeWord(txt);
+      var range = sel.getRangeAt(0);
       lookupPress.fired = Date.now();
-      openWordCard(word, sentenceFromRange(sel.getRangeAt(0), word));
+      activateReadingPair(readingPairForNode(range.startContainer));
+      openWordCard(word, sentenceFromRange(range, word));
     }, 40);
   }
   document.addEventListener('mouseup', maybeLookupSelection);

@@ -1,4 +1,4 @@
-const CACHE = 'ky-workbench-v13';
+const CACHE = 'ky-workbench-v14';
 const ASSETS = [
   './', './index.html', './styles.css', './app.js',
   './data/plan.js', './data/demo.js', './data/dict.js', './data/real-exams.json', './manifest.webmanifest', './icons/icon.svg'
