@@ -1,5 +1,5 @@
 // Bump this version whenever bundled study data changes.
-const CACHE = 'ky-workbench-v16';
+const CACHE = 'ky-workbench-v17';
 const ASSETS = [
   './', './index.html', './styles.css', './app.js',
   './data/plan.js', './data/demo.js', './data/dict.js', './data/real-exams.json', './manifest.webmanifest', './icons/icon.svg'

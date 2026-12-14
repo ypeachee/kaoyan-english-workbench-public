@@ -37,6 +37,10 @@ jobs:
               assert paper.get("passage"), f"篇目缺少 passage: {paper.get('id')}"
               questions = paper.get("questions") or []
               assert questions, f"篇目缺少题目: {paper.get('id')}"
+              for question in questions:
+                  explanation = str(question.get("explanation", "")).strip()
+                  assert explanation, f"题目缺少解析: {paper.get('id')} q{question.get('id')}"
+                  assert not explanation.endswith("…"), f"解析仍以省略号截断: {paper.get('id')} q{question.get('id')}"
 
           question_count = sum(len(paper.get("questions") or []) for paper in papers)
           assert question_count == 740, f"题目数量不是 740，实际为 {question_count}"
